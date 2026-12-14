@@ -520,6 +520,69 @@ LOGOS_TEST(send_generic_public_transaction_shard_override) {
     LOGOS_ASSERT_TRUE(bytesEqual(MockWalletFfiCapture::lastMentions[1].program_account_id, 0xCC));
 }
 
+// A mention authorizes exactly when its account must sign. Left unset, the wallet
+// FFI strips every mention's authorization (types.rs `without_authorization`), so a
+// signed root actor gets no grant and its program refuses (e.g. a token holding's
+// InitializeHolding asserts `is_authorized()`), simulated as WouldRevert.
+LOGOS_TEST(send_generic_public_transaction_signed_mentions_authorize) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    // Token holding initialization: the holder signs, the definition does not.
+    module.send_generic_public_transaction({VALID_ID, VALID_ID_2}, 0, {true, false}, {0x01}, "", {VALID_ID_C, VALID_ID_C}, "", true);
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
+    const auto& mentions = MockWalletFfiCapture::lastMentions;
+    LOGOS_ASSERT_EQ(mentions.size(), static_cast<size_t>(2));
+    LOGOS_ASSERT_EQ(mentions[0].identity.kind, FfiAccountIdentityKind_Public);
+    LOGOS_ASSERT_TRUE(mentions[0].authorizes);
+    LOGOS_ASSERT_EQ(mentions[1].identity.kind, FfiAccountIdentityKind_PublicNoSign);
+    LOGOS_ASSERT_FALSE(mentions[1].authorizes);
+}
+
+LOGOS_TEST(send_generic_public_transaction_authorization_follows_each_signing_requirement) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    module.send_generic_public_transaction(
+        {VALID_ID, VALID_ID_2, VALID_ID_C, VALID_ID_D}, 2, {false, true, false, true}, {0x02},
+        "", {VALID_ID_C, VALID_ID_C, VALID_ID_D, VALID_ID_D}, "", true);
+    const auto& mentions = MockWalletFfiCapture::lastMentions;
+    LOGOS_ASSERT_EQ(mentions.size(), static_cast<size_t>(4));
+    const bool expected[] = {false, true, false, true};
+    for (size_t i = 0; i < mentions.size(); ++i) {
+        LOGOS_ASSERT_EQ(mentions[i].authorizes, expected[i]);
+        LOGOS_ASSERT_EQ(mentions[i].identity.kind,
+                        expected[i] ? FfiAccountIdentityKind_Public : FfiAccountIdentityKind_PublicNoSign);
+    }
+    // An unsigned root stays unauthorized: authorization follows signing, not the root.
+    LOGOS_ASSERT_FALSE(mentions[2].authorizes);
+    LOGOS_ASSERT_TRUE(bytesEqual(mentions[2].program_account_id, 0xDD));
+}
+
+LOGOS_TEST(send_generic_public_transaction_fee_payer_grants_no_authorization) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    // A signing payer is passed through and authorizes as its mention does.
+    module.send_generic_public_transaction({VALID_ID, VALID_ID_2}, 0, {true, false}, {0x01}, VALID_ID, {VALID_ID_C, VALID_ID_C}, "", true);
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::lastPayerSet);
+    LOGOS_ASSERT_TRUE(bytesEqual(MockWalletFfiCapture::lastPayer, 0xAA));
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::lastMentions[0].authorizes);
+
+    // A payer that is an unsigned mention pays (the FFI co-signs the fee only); its
+    // mention stays unauthorized.
+    module.send_generic_public_transaction({VALID_ID, VALID_ID_2}, 0, {true, false}, {0x01}, VALID_ID_2, {VALID_ID_C, VALID_ID_C}, "", true);
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::lastPayerSet);
+    LOGOS_ASSERT_TRUE(bytesEqual(MockWalletFfiCapture::lastPayer, 0xBB));
+    LOGOS_ASSERT_FALSE(MockWalletFfiCapture::lastMentions[1].authorizes);
+
+    // No payer: none is passed, and authorization is unchanged.
+    module.send_generic_public_transaction({VALID_ID, VALID_ID_2}, 0, {true, false}, {0x01}, "", {VALID_ID_C, VALID_ID_C}, "", true);
+    LOGOS_ASSERT_FALSE(MockWalletFfiCapture::lastPayerSet);
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::lastMentions[0].authorizes);
+    LOGOS_ASSERT_FALSE(MockWalletFfiCapture::lastMentions[1].authorizes);
+}
+
 LOGOS_TEST(send_generic_public_transaction_shard_size_mismatch_error_json) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;
@@ -699,6 +762,43 @@ LOGOS_TEST(send_generic_private_transaction_with_accounts_mentions_each_kind) {
     // Every mention is of the called program's shard unless overridden.
     for (const FfiAccountMention& mention : mentions)
         LOGOS_ASSERT_TRUE(bytesEqual(mention.program_account_id, 0xCC));
+}
+
+// Owned private accounts authorize (the wallet holds their authorization key; left
+// unset they would get only a nullifying key). An account the wallet cannot sign for
+// never authorizes: a public_no_sign mention, or a foreign private account.
+LOGOS_TEST(send_generic_private_transaction_with_accounts_authorizes_only_signable_accounts) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    LOGOS_ASSERT_TRUE(sendWithAccounts(
+        module,
+        {describedAccount("private_owned", VALID_ID),
+         describedAccount("public_no_sign", VALID_ID_2),
+         describedAccount("public", VALID_ID_2),
+         foreignAccount()})["success"].get<bool>());
+    const auto& mentions = MockWalletFfiCapture::lastMentions;
+    LOGOS_ASSERT_EQ(mentions.size(), static_cast<size_t>(4));
+    LOGOS_ASSERT_TRUE(mentions[0].authorizes);
+    LOGOS_ASSERT_FALSE(mentions[1].authorizes);
+    LOGOS_ASSERT_TRUE(mentions[2].authorizes);
+    LOGOS_ASSERT_FALSE(mentions[3].authorizes);
+}
+
+LOGOS_TEST(send_generic_private_transaction_owned_accounts_authorize) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    const std::string root = R"({"kind": "disclosed", "account_id": ")" + VALID_ID_C + R"("})";
+    LOGOS_ASSERT_TRUE(parseObject(module.send_generic_private_transaction(
+        {VALID_ID, VALID_ID_2}, 0, {0x01}, {0x7f}, root, {}, {}, {VALID_ID_C, VALID_ID_C}, "", false
+    ))["success"].get<bool>());
+    const auto& mentions = MockWalletFfiCapture::lastMentions;
+    LOGOS_ASSERT_EQ(mentions.size(), static_cast<size_t>(2));
+    for (const FfiAccountMention& mention : mentions) {
+        LOGOS_ASSERT_EQ(mention.identity.kind, FfiAccountIdentityKind_PrivateOwned);
+        LOGOS_ASSERT_TRUE(mention.authorizes);
+    }
 }
 
 LOGOS_TEST(send_generic_private_transaction_with_accounts_never_frees_a_foreign_account_through_the_ffi) {

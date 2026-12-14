@@ -21,12 +21,23 @@ using namespace marshalling;
 
 namespace {
     // Mentions borrow the identities' heap fields; free the identities only after use.
+    //
+    // `authorizes[i]` is whether mention i authorizes its actor: true only for an account the
+    // caller asked to sign (a public signing requirement, or an owned private account). The
+    // wallet FFI drops a mention's authorization when the flag is false
+    // (`FfiAccountMention` -> `AccountMention::without_authorization`), so leaving it unset
+    // would leave every signed actor without its grant.
     bool buildAccountMentions(
         const std::vector<FfiAccountIdentity>& identities,
+        const std::vector<bool>& authorizes,
         const std::vector<std::string>& actor_state_program_account_ids_hex,
         std::vector<FfiAccountMention>& out_mentions,
         std::string& out_error
     ) {
+        if (authorizes.size() != identities.size()) {
+            out_error = "authorizations must match account_ids in size";
+            return false;
+        }
         if (!actor_state_program_account_ids_hex.empty() && actor_state_program_account_ids_hex.size() != identities.size()) {
             out_error = "actor_state_program_account_ids_hex must be empty or match account_ids in size";
             return false;
@@ -37,6 +48,7 @@ namespace {
         for (size_t i = 0; i < identities.size(); ++i) {
             FfiAccountMention mention{};
             mention.identity = identities[i];
+            mention.authorizes = authorizes[i];
 
             const bool hasOverride =
                 !actor_state_program_account_ids_hex.empty() && !actor_state_program_account_ids_hex[i].empty();
@@ -62,6 +74,8 @@ namespace {
     struct PrivateSendAccounts {
         std::vector<FfiAccountIdentity> identities;
         std::vector<bool> resolved_by_ffi;
+        // Whether each mention authorizes: an account this wallet signs for, never a foreign one.
+        std::vector<bool> authorizes;
         std::vector<std::unique_ptr<std::vector<uint8_t>>> viewing_keys;
 
         PrivateSendAccounts() = default;
@@ -75,9 +89,10 @@ namespace {
             }
         }
 
-        void addResolved(const FfiAccountIdentity& identity) {
+        void addResolved(const FfiAccountIdentity& identity, bool authorizes_actor) {
             identities.push_back(identity);
             resolved_by_ffi.push_back(true);
+            authorizes.push_back(authorizes_actor);
         }
 
         void addForeign(FfiAccountIdentity identity, std::vector<uint8_t> viewing_key) {
@@ -86,6 +101,8 @@ namespace {
             identity.viewing_public_key_len = static_cast<uintptr_t>(viewing_keys.back()->size());
             identities.push_back(identity);
             resolved_by_ffi.push_back(false);
+            // The wallet holds no key for a foreign private account.
+            authorizes.push_back(false);
         }
     };
 
@@ -108,7 +125,7 @@ namespace {
                         ": wallet FFI error " + std::to_string(ffi_error);
                 return false;
             }
-            accounts.addResolved(identity);
+            accounts.addResolved(identity, true);
         }
         return true;
     }
@@ -173,7 +190,8 @@ namespace {
             error = "resolving " + kind + " failed: wallet FFI error " + std::to_string(ffi_error);
             return false;
         }
-        accounts.addResolved(identity);
+        // private_owned and public sign; public_no_sign does not.
+        accounts.addResolved(identity, kind != JsonKeys::KindPublicNoSign);
         return true;
     }
 
@@ -247,6 +265,7 @@ namespace {
         WalletHandle* wallet_handle,
         const char* method,
         const std::vector<FfiAccountIdentity>& identities,
+        const std::vector<bool>& authorizes,
         const uint64_t root_mention,
         const std::vector<uint8_t>& message,
         const std::vector<uint8_t>& program_elf,
@@ -338,6 +357,7 @@ namespace {
         std::string mentions_error;
         if (!buildAccountMentions(
                 identities,
+                authorizes,
                 actor_state_program_account_ids_hex,
                 mentions,
                 mentions_error
@@ -982,8 +1002,9 @@ std::string LEZCoreModule::send_generic_public_transaction(
 
     std::vector<FfiAccountMention> mentions;
     std::string mentions_error;
+    // A mention authorizes exactly when its account must sign.
     if (!buildAccountMentions(
-            identities_resolved, actor_state_program_account_ids_hex, mentions, mentions_error
+            identities_resolved, signing_requirements, actor_state_program_account_ids_hex, mentions, mentions_error
         )) {
         fprintf(stderr, "send_generic_public_transaction: %s\n", mentions_error.c_str());
         free_identities();
@@ -1038,6 +1059,7 @@ std::string LEZCoreModule::send_generic_private_transaction(
         walletHandle,
         "send_generic_private_transaction",
         accounts.identities,
+        accounts.authorizes,
         root_mention,
         message,
         program_elf,
@@ -1076,6 +1098,7 @@ std::string LEZCoreModule::send_generic_private_transaction_with_accounts(
         walletHandle,
         "send_generic_private_transaction_with_accounts",
         accounts.identities,
+        accounts.authorizes,
         root_mention,
         message,
         program_elf,

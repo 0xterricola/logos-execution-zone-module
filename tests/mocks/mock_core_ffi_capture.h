@@ -23,6 +23,9 @@ extern uint8_t lastTransferPrivateIdentifier[32];
 
 // Last generic transaction's arguments. Pointers inside are only valid during the call.
 extern std::vector<FfiAccountMention> lastMentions;
+// Last generic public transaction's fee payer, when one was passed.
+extern bool lastPayerSet;
+extern FfiBytes32 lastPayer;
 // Each last mention's viewing public key bytes, copied while the call's pointers were valid.
 extern std::vector<std::vector<uint8_t>> lastViewingPublicKeys;
 extern FfiBytes32 lastSelfAccountId;

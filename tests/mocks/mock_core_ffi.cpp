@@ -25,6 +25,8 @@ namespace MockWalletFfiCapture {
 
 FfiSigningKeyState lastRecipientInitialKey{};
 std::vector<FfiAccountMention> lastMentions;
+bool lastPayerSet = false;
+FfiBytes32 lastPayer{};
 std::vector<std::vector<uint8_t>> lastViewingPublicKeys;
 std::vector<FfiDependency> lastPrograms;
 std::string lastSequencerHome;
@@ -585,6 +587,8 @@ uintptr_t account_mentions_size, uintptr_t root_mention, const uint8_t *message,
 const FfiBytes32 *payer, FfiTransactionResult *out_result) {
     LOGOS_CMOCK_RECORD("wallet_ffi_send_generic_public_transaction");
     MockWalletFfiCapture::lastMentions.assign(account_mentions, account_mentions + account_mentions_size);
+    MockWalletFfiCapture::lastPayerSet = payer != nullptr;
+    MockWalletFfiCapture::lastPayer = payer ? *payer : FfiBytes32{};
     return fillTransactionResult("wallet_ffi_send_generic_public_transaction", out_result);
 }
 
