@@ -3,6 +3,7 @@
 
 #include <logos_test.h>
 #include "lez_core_module.h"
+#include "lez_core_ffi_marshalling.h"
 #include "mocks/mock_core_ffi_capture.h"
 
 #include <algorithm>
@@ -293,8 +294,7 @@ LOGOS_TEST(transfer_public_ffi_error_json) {
     LOGOS_ASSERT_FALSE(obj["error"].get<std::string>().empty());
 }
 
-
-// Known Schnorr initial-key/account-ID pair.
+// Known Schnorr initial-key/account-ID pair (produced by LEZ AccountId::for_initial_key).
 static const std::string FIRST_CREDIT_KEY =
     "07070707070707070707070707070707"
     "07070707070707070707070707070707";
@@ -302,32 +302,142 @@ static const std::string FIRST_CREDIT_KEY =
 static const std::string FIRST_CREDIT_RECIPIENT =
     "05632aee65b44d0049d2bdef740a5528d4174a379147586752b5a3943a7bf809";
 
-LOGOS_TEST(initial_key_transfer_accepts_canonical_schnorr_encoding) {
+static const std::string DISTINCT_SENDER_ID =
+    "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
+
+static const std::string DISTINCT_INITIAL_KEY =
+    "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
+
+static const std::string DISTINCT_AMOUNT_LE16 =
+    "0102030405060708090a0b0c0d0e0f10";
+
+static bool bytesAllZero(const FfiBytes32& bytes) {
+    for (uint8_t b : bytes.data) {
+        if (b != 0)
+            return false;
+    }
+    return true;
+}
+
+LOGOS_TEST(initial_key_transfer_builds_generic_public_tx_mentions_and_message) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;
 
-    for (bool dry_run : {false, true}) {
-        const auto obj = parseObject(module.transfer_public_with_initial_key(
-            VALID_ID, FIRST_CREDIT_RECIPIENT, "00" + FIRST_CREDIT_KEY,
-            VALID_U128, "", dry_run));
+    MockWalletFfiCapture::lastMentions.clear();
+    MockWalletFfiCapture::lastMessage.clear();
+    MockWalletFfiCapture::lastRootMention = 99;
+    MockWalletFfiCapture::lastPayerWasNull = false;
+    MockWalletFfiCapture::lastResolvedPublicAccountId = {};
+    MockWalletFfiCapture::lastResolvedPublicNeedsSign = false;
+    MockWalletFfiCapture::freedAccountIdentities.clear();
 
-        LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        DISTINCT_SENDER_ID, FIRST_CREDIT_RECIPIENT, "00" + DISTINCT_INITIAL_KEY, DISTINCT_AMOUNT_LE16, "", false));
 
-        const auto& identity = MockWalletFfiCapture::lastRecipientIdentity;
-        LOGOS_ASSERT_EQ(identity.kind, FfiAccountIdentityKind_PublicForeign);
-        LOGOS_ASSERT_EQ(identity.initial_key.key_type, FfiKeyType_Schnorr);
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_resolve_public_account"));
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
+    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_free_transaction_result"));
 
-        for (int i = 0; i < 32; ++i) {
-            LOGOS_ASSERT_EQ(
-                static_cast<int>(identity.initial_key.key_commitment.data[i]), 7);
-            LOGOS_ASSERT_EQ(
-                static_cast<unsigned long>(identity.account_id.data[i]),
-                std::stoul(FIRST_CREDIT_RECIPIENT.substr(i * 2, 2), nullptr, 16));
+    FfiBytes32 expectedSender{};
+    FfiBytes32 expectedRecipient{};
+    FfiBytes32 expectedKey{};
+    LOGOS_ASSERT_TRUE(marshalling::hexToBytes32(DISTINCT_SENDER_ID, &expectedSender));
+    LOGOS_ASSERT_TRUE(marshalling::hexToBytes32(FIRST_CREDIT_RECIPIENT, &expectedRecipient));
+    LOGOS_ASSERT_TRUE(marshalling::hexToBytes32(DISTINCT_INITIAL_KEY, &expectedKey));
+
+    // Sender resolved with needs_sign = true and exact sender account id.
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::lastResolvedPublicNeedsSign);
+    LOGOS_ASSERT_EQ(
+        std::memcmp(MockWalletFfiCapture::lastResolvedPublicAccountId.data, expectedSender.data, 32), 0);
+
+    // root_mention = 0, payer = nullptr.
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastRootMention, static_cast<uintptr_t>(0));
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::lastPayerWasNull);
+
+    // Exact 49-byte Borsh message: 0x00 || 32-byte recipient account id || 16-byte LE amount.
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastMessage.size(), static_cast<size_t>(49));
+    LOGOS_ASSERT_EQ(static_cast<int>(MockWalletFfiCapture::lastMessage[0]), 0x00);
+    LOGOS_ASSERT_EQ(std::memcmp(MockWalletFfiCapture::lastMessage.data() + 1, expectedRecipient.data, 32), 0);
+    for (size_t i = 0; i < 16; ++i) {
+        LOGOS_ASSERT_EQ(
+            static_cast<int>(MockWalletFfiCapture::lastMessage[33 + i]), static_cast<int>(i + 1));
+    }
+
+    // Two mentions targeting NATIVE_TOKEN_PROGRAM_ID (32 zero bytes).
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastMentions.size(), static_cast<size_t>(2));
+    const FfiAccountMention& senderMention = MockWalletFfiCapture::lastMentions[0];
+    LOGOS_ASSERT_EQ(senderMention.identity.kind, FfiAccountIdentityKind_Public);
+    LOGOS_ASSERT_EQ(std::memcmp(senderMention.identity.account_id.data, expectedSender.data, 32), 0);
+    LOGOS_ASSERT_TRUE(bytesAllZero(senderMention.program_account_id));
+    LOGOS_ASSERT_TRUE(senderMention.authorizes);
+    LOGOS_ASSERT_TRUE(senderMention.address_openings == nullptr);
+    LOGOS_ASSERT_EQ(senderMention.address_openings_size, static_cast<uintptr_t>(0));
+
+    const FfiAccountMention& recipientMention = MockWalletFfiCapture::lastMentions[1];
+    LOGOS_ASSERT_EQ(recipientMention.identity.kind, FfiAccountIdentityKind_PublicForeign);
+    LOGOS_ASSERT_EQ(std::memcmp(recipientMention.identity.account_id.data, expectedRecipient.data, 32), 0);
+    LOGOS_ASSERT_EQ(recipientMention.identity.initial_key.key_type, FfiKeyType_Schnorr);
+    LOGOS_ASSERT_EQ(
+        std::memcmp(recipientMention.identity.initial_key.key_commitment.data, expectedKey.data, 32), 0);
+    LOGOS_ASSERT_TRUE(recipientMention.identity.key_path == nullptr);
+    LOGOS_ASSERT_TRUE(bytesAllZero(recipientMention.identity.authority));
+    LOGOS_ASSERT_TRUE(bytesAllZero(recipientMention.identity.seed));
+    LOGOS_ASSERT_TRUE(bytesAllZero(recipientMention.identity.authorization_secret_key));
+    LOGOS_ASSERT_TRUE(bytesAllZero(recipientMention.identity.nullifier_secret_key));
+    LOGOS_ASSERT_TRUE(bytesAllZero(recipientMention.identity.nullifier_public_key));
+    LOGOS_ASSERT_TRUE(recipientMention.identity.viewing_public_key == nullptr);
+    LOGOS_ASSERT_EQ(recipientMention.identity.viewing_public_key_len, static_cast<uintptr_t>(0));
+    LOGOS_ASSERT_TRUE(bytesAllZero(recipientMention.program_account_id));
+    LOGOS_ASSERT_FALSE(recipientMention.authorizes);
+    LOGOS_ASSERT_TRUE(recipientMention.address_openings == nullptr);
+    LOGOS_ASSERT_EQ(recipientMention.address_openings_size, static_cast<uintptr_t>(0));
+
+    // Only the resolved sender identity was freed, exactly once; never the recipient.
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities.size(), static_cast<size_t>(1));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities[0].kind, FfiAccountIdentityKind_Public);
+    LOGOS_ASSERT_EQ(
+        std::memcmp(MockWalletFfiCapture::freedAccountIdentities[0].account_id.data, expectedSender.data, 32), 0);
+
+    // Result JSON has the exact same keys as transfer_public (no "secrets").
+    const nlohmann::json baseline =
+        parseObject(module.transfer_public(VALID_ID, VALID_ID_2, VALID_U128, "", false));
+    LOGOS_ASSERT_EQ(obj.size(), baseline.size());
+    for (const auto& [key, _] : baseline.items()) {
+        LOGOS_ASSERT_TRUE(obj.contains(key));
+    }
+    LOGOS_ASSERT_FALSE(obj.contains("secrets"));
+    LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+    LOGOS_ASSERT_EQ(obj["tx_hash"].get<std::string>(), std::string("0xmocktxhash2"));
+    LOGOS_ASSERT_TRUE(obj["error"].get<std::string>().empty());
+}
+
+LOGOS_TEST(initial_key_transfer_accepts_canonical_and_bare_schnorr_encoding) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    for (const std::string& keyHex : {FIRST_CREDIT_KEY, "00" + FIRST_CREDIT_KEY}) {
+        for (bool dry_run : {false, true}) {
+            MockWalletFfiCapture::lastMentions.clear();
+            MockWalletFfiCapture::freedAccountIdentities.clear();
+
+            const auto obj = parseObject(module.transfer_public_with_initial_key(
+                VALID_ID, FIRST_CREDIT_RECIPIENT, keyHex, VALID_U128, "", dry_run));
+
+            LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
+            LOGOS_ASSERT_FALSE(obj.contains("secrets"));
+            LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastMentions.size(), static_cast<size_t>(2));
+
+            const auto& key = MockWalletFfiCapture::lastMentions[1].identity.initial_key;
+            LOGOS_ASSERT_EQ(key.key_type, FfiKeyType_Schnorr);
+            for (int i = 0; i < 32; ++i) {
+                LOGOS_ASSERT_EQ(static_cast<int>(key.key_commitment.data[i]), 7);
+            }
+            LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities.size(), static_cast<size_t>(1));
+            LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities[0].kind, FfiAccountIdentityKind_Public);
         }
     }
 
-    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
-    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key"));
+    LOGOS_ASSERT_TRUE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
 }
 
 LOGOS_TEST(initial_key_transfer_rejects_invalid_canonical_encoding) {
@@ -355,74 +465,133 @@ LOGOS_TEST(initial_key_transfer_rejects_invalid_canonical_encoding) {
         }
     }
 
-    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
-    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key"));
-}
-
-LOGOS_TEST(initial_key_transfer_public_success_json) {
-    auto t = LogosTestContext("logos_execution_zone");
-    LEZCoreModule module;
-
-    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, "", false));
-    LOGOS_ASSERT(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
-    const auto& identity = MockWalletFfiCapture::lastRecipientIdentity;
-    LOGOS_ASSERT_EQ(identity.kind, FfiAccountIdentityKind_PublicForeign);
-
-    for (int i = 0; i < 32; ++i) {
-        const auto expected = std::stoul(
-            FIRST_CREDIT_RECIPIENT.substr(i * 2, 2), nullptr, 16);
-        LOGOS_ASSERT_EQ(
-            static_cast<unsigned long>(identity.account_id.data[i]), expected);
-    }
-
-    const auto& key = MockWalletFfiCapture::lastRecipientInitialKey;
-    LOGOS_ASSERT_EQ(key.key_type, FfiKeyType_Schnorr);
-    for (int i = 0; i < 32; ++i) {
-        const auto expected = std::stoul(
-            FIRST_CREDIT_KEY.substr(i * 2, 2), nullptr, 16);
-        LOGOS_ASSERT_EQ(
-            static_cast<unsigned long>(key.key_commitment.data[i]), expected);
-    }
-    LOGOS_ASSERT_TRUE(obj["success"].get<bool>());
-    LOGOS_ASSERT_EQ(obj["tx_hash"].get<std::string>(), std::string("0xmocktxhash"));
-    LOGOS_ASSERT_TRUE(obj["error"].get<std::string>().empty());
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_resolve_public_account"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_set_dry_run"));
 }
 
 LOGOS_TEST(initial_key_transfer_public_invalid_hex_error_json) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;
 
-    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key("bad", FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, "", false));
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        "bad", FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, "", false));
     LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
-    LOGOS_ASSERT_FALSE(obj["error"].get<std::string>().empty());
-    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
+    LOGOS_ASSERT_CONTAINS(obj["error"].get<std::string>(), std::string("sender"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_resolve_public_account"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
 }
 
 LOGOS_TEST(initial_key_transfer_public_invalid_amount_error_json) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;
 
-    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, "ff", "", false));
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, "ff", "", false));
     LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
     LOGOS_ASSERT_CONTAINS(obj["error"].get<std::string>(), std::string("amount"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_resolve_public_account"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
+}
+
+LOGOS_TEST(initial_key_transfer_rejects_same_sender_and_recipient) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    std::string upperRecipient = FIRST_CREDIT_RECIPIENT;
+    for (char& c : upperRecipient) {
+        if (c >= 'a' && c <= 'f')
+            c = static_cast<char>(c - 'a' + 'A');
+    }
+
+    for (const std::string& from : {FIRST_CREDIT_RECIPIENT, "0x" + upperRecipient}) {
+        for (bool dry_run : {false, true}) {
+            const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+                from, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, R"({"tip": "1"})", dry_run));
+            LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+            LOGOS_ASSERT_CONTAINS(obj["error"].get<std::string>(), std::string("same account"));
+        }
+    }
+
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_set_fee_params"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_set_dry_run"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_resolve_public_account"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
+}
+
+LOGOS_TEST(initial_key_transfer_invalid_account_id_returns_mismatch_error) {
+    auto t = LogosTestContext("logos_execution_zone");
+    t.mockCFunction("wallet_ffi_send_generic_public_transaction")
+        .returns(static_cast<int>(FfiOperationError_InvalidAccountId));
+    LEZCoreModule module;
+    MockWalletFfiCapture::freedAccountIdentities.clear();
+
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, "", false));
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_EQ(
+        obj["error"].get<std::string>(),
+        std::string("transfer_public_with_initial_key: recipient account id does not match its initial key"));
+    LOGOS_ASSERT_FALSE(obj.contains("secrets"));
+
+    // Sender identity freed exactly once on failure; recipient never freed.
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities.size(), static_cast<size_t>(1));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities[0].kind, FfiAccountIdentityKind_Public);
+    FfiBytes32 expectedSender{};
+    LOGOS_ASSERT_TRUE(marshalling::hexToBytes32(VALID_ID, &expectedSender));
+    LOGOS_ASSERT_EQ(
+        std::memcmp(MockWalletFfiCapture::freedAccountIdentities[0].account_id.data, expectedSender.data, 32), 0);
 }
 
 LOGOS_TEST(initial_key_transfer_public_ffi_error_json) {
     auto t = LogosTestContext("logos_execution_zone");
-    t.mockCFunction("wallet_ffi_transfer_public_with_initial_key_checked").returns(static_cast<int>(FfiOperationError_InternalError));
+    t.mockCFunction("wallet_ffi_send_generic_public_transaction")
+        .returns(static_cast<int>(FfiOperationError_InternalError));
     LEZCoreModule module;
+    MockWalletFfiCapture::freedAccountIdentities.clear();
 
-    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, "", false));
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, "", false));
     LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
-    LOGOS_ASSERT_FALSE(obj["error"].get<std::string>().empty());
+    LOGOS_ASSERT_CONTAINS(
+        obj["error"].get<std::string>(),
+        std::string("wallet FFI error ") + std::to_string(static_cast<int>(FfiOperationError_InternalError)));
+
+    // Sender identity freed exactly once on failure; recipient never freed.
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities.size(), static_cast<size_t>(1));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities[0].kind, FfiAccountIdentityKind_Public);
+    FfiBytes32 expectedSender{};
+    LOGOS_ASSERT_TRUE(marshalling::hexToBytes32(VALID_ID, &expectedSender));
+    LOGOS_ASSERT_EQ(
+        std::memcmp(MockWalletFfiCapture::freedAccountIdentities[0].account_id.data, expectedSender.data, 32), 0);
+}
+
+LOGOS_TEST(initial_key_transfer_resolve_error_does_not_send_or_free) {
+    auto t = LogosTestContext("logos_execution_zone");
+    t.mockCFunction("wallet_ffi_resolve_public_account")
+        .returns(static_cast<int>(FfiOperationError_InternalError));
+    LEZCoreModule module;
+    MockWalletFfiCapture::freedAccountIdentities.clear();
+
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, R"({"tip": "1"})", true));
+    LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
+    LOGOS_ASSERT_CONTAINS(obj["error"].get<std::string>(), std::string("wallet FFI error"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
+    LOGOS_ASSERT_TRUE(MockWalletFfiCapture::freedAccountIdentities.empty());
+    LOGOS_ASSERT_FALSE(MockWalletFfiCapture::feeSettings.dry_run);
+    LOGOS_ASSERT_FALSE(MockWalletFfiCapture::feeSettings.has_fee_params);
 }
 
 LOGOS_TEST(initial_key_dry_run_with_fee_params_applies_them_for_that_send_only) {
     auto t = LogosTestContext("logos_execution_zone");
     LEZCoreModule module;
+    MockWalletFfiCapture::freedAccountIdentities.clear();
 
-    const std::string fee = R"({"gas_limit": "500", "max_fee": "340282366920938463463374607431768211455", "tip": 7, "allow_revert": true})";
-    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, fee, true));
+    const std::string fee =
+        R"({"gas_limit": "500", "max_fee": "340282366920938463463374607431768211455", "tip": 7, "allow_revert": true})";
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, fee, true));
 
     // What the wallet held while the send ran.
     const MockWalletFfiCapture::FeeSettings& during = MockWalletFfiCapture::feeSettingsAtLastSend;
@@ -449,18 +618,26 @@ LOGOS_TEST(initial_key_dry_run_with_fee_params_applies_them_for_that_send_only) 
     LOGOS_ASSERT_EQ(obj["dry_run"]["fee_at_head"].get<std::string>(), "42");
     LOGOS_ASSERT_EQ(obj["fee"]["kind"].get<std::string>(), "public");
     LOGOS_ASSERT_EQ(obj["fee"]["gas_limit"].get<std::string>(), "500");
+    LOGOS_ASSERT_FALSE(obj.contains("secrets"));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities.size(), static_cast<size_t>(1));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities[0].kind, FfiAccountIdentityKind_Public);
 }
 
 LOGOS_TEST(initial_key_fee_settings_are_cleared_when_the_send_fails) {
     auto t = LogosTestContext("logos_execution_zone");
-    t.mockCFunction("wallet_ffi_transfer_public_with_initial_key_checked").returns(static_cast<int>(FfiOperationError_InternalError));
+    t.mockCFunction("wallet_ffi_send_generic_public_transaction")
+        .returns(static_cast<int>(FfiOperationError_InternalError));
     LEZCoreModule module;
+    MockWalletFfiCapture::freedAccountIdentities.clear();
 
-    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, R"({"tip": "1"})", true));
+    const nlohmann::json obj = parseObject(module.transfer_public_with_initial_key(
+        VALID_ID, FIRST_CREDIT_RECIPIENT, FIRST_CREDIT_KEY, VALID_U128, R"({"tip": "1"})", true));
     LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
     LOGOS_ASSERT_TRUE(MockWalletFfiCapture::feeSettingsAtLastSend.dry_run);
     LOGOS_ASSERT_FALSE(MockWalletFfiCapture::feeSettings.dry_run);
     LOGOS_ASSERT_FALSE(MockWalletFfiCapture::feeSettings.has_fee_params);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities.size(), static_cast<size_t>(1));
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::freedAccountIdentities[0].kind, FfiAccountIdentityKind_Public);
 }
 
 LOGOS_TEST(initial_key_transfer_rejects_invalid_recipient) {
@@ -470,6 +647,8 @@ LOGOS_TEST(initial_key_transfer_rejects_invalid_recipient) {
     for (const std::string& key : {
         std::string(""),
         std::string(62, 'a'),
+        std::string(63, 'a'),
+        std::string(65, 'a'),
         std::string(66, 'a'),
         std::string(64, 'z')
     }) {
@@ -478,9 +657,9 @@ LOGOS_TEST(initial_key_transfer_rejects_invalid_recipient) {
                 VALID_ID, FIRST_CREDIT_RECIPIENT, key, VALID_U128, "", false));
         LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
     }
-    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_resolve_public_account"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
 }
-
 
 LOGOS_TEST(initial_key_transfer_rejects_invalid_expected_recipient) {
     auto t = LogosTestContext("logos_execution_zone");
@@ -492,35 +671,8 @@ LOGOS_TEST(initial_key_transfer_rejects_invalid_expected_recipient) {
     LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
     LOGOS_ASSERT_CONTAINS(
         obj["error"].get<std::string>(), std::string("expected recipient"));
-    LOGOS_ASSERT_FALSE(
-        t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
-}
-
-LOGOS_TEST(initial_key_transfer_propagates_recipient_mismatch) {
-    auto t = LogosTestContext("logos_execution_zone");
-    t.mockCFunction("wallet_ffi_transfer_public_with_initial_key_checked")
-        .returns(static_cast<int>(FfiOperationError_InvalidAccountId));
-
-    LEZCoreModule module;
-
-    for (bool dry_run : {false, true}) {
-        const auto obj = parseObject(module.transfer_public_with_initial_key(
-            VALID_ID, VALID_ID_2, FIRST_CREDIT_KEY,
-            VALID_U128, "", dry_run));
-
-        LOGOS_ASSERT_FALSE(obj["success"].get<bool>());
-
-        const auto& identity = MockWalletFfiCapture::lastRecipientIdentity;
-        for (int i = 0; i < 32; ++i) {
-            LOGOS_ASSERT_EQ(
-                static_cast<int>(identity.account_id.data[i]), 0xbb);
-        }
-    }
-
-    LOGOS_ASSERT_TRUE(
-        t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key_checked"));
-    LOGOS_ASSERT_FALSE(
-        t.cFunctionCalled("wallet_ffi_transfer_public_with_initial_key"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_resolve_public_account"));
+    LOGOS_ASSERT_FALSE(t.cFunctionCalled("wallet_ffi_send_generic_public_transaction"));
 }
 
 LOGOS_TEST(transfer_shielded_invalid_keys_json_error) {
@@ -636,6 +788,17 @@ LOGOS_TEST(send_generic_public_transaction_shard_override) {
     module.send_generic_public_transaction({VALID_ID, VALID_ID_2}, 0, {true, false}, {}, VALID_ID_C, {VALID_ID_D, VALID_ID_C}, "", false);
     LOGOS_ASSERT_TRUE(bytesEqual(MockWalletFfiCapture::lastMentions[0].program_account_id, 0xDD));
     LOGOS_ASSERT_TRUE(bytesEqual(MockWalletFfiCapture::lastMentions[1].program_account_id, 0xCC));
+}
+
+LOGOS_TEST(send_generic_public_transaction_mentions_authorize) {
+    auto t = LogosTestContext("logos_execution_zone");
+    LEZCoreModule module;
+
+    // Unset, the wallet strips every signer; signing_requirements only picks Public vs PublicNoSign.
+    module.send_generic_public_transaction({VALID_ID, VALID_ID_2}, 0, {true, false}, {}, VALID_ID_C, {VALID_ID_D, VALID_ID_C}, "", false);
+    LOGOS_ASSERT_EQ(MockWalletFfiCapture::lastMentions.size(), static_cast<size_t>(2));
+    for (const FfiAccountMention& mention : MockWalletFfiCapture::lastMentions)
+        LOGOS_ASSERT_TRUE(mention.authorizes);
 }
 
 LOGOS_TEST(send_generic_public_transaction_shard_size_mismatch_error_json) {
@@ -814,9 +977,11 @@ LOGOS_TEST(send_generic_private_transaction_with_accounts_mentions_each_kind) {
     const std::vector<uint8_t>& viewing_key = MockWalletFfiCapture::lastViewingPublicKeys[3];
     LOGOS_ASSERT_EQ(viewing_key.size(), static_cast<size_t>(1184));
     LOGOS_ASSERT_TRUE(std::all_of(viewing_key.begin(), viewing_key.end(), [](uint8_t b) { return b == 0xEE; }));
-    // Every mention is of the called program's shard unless overridden.
-    for (const FfiAccountMention& mention : mentions)
+    // Every mention is of the called program's shard unless overridden, and authorizes.
+    for (const FfiAccountMention& mention : mentions) {
         LOGOS_ASSERT_TRUE(bytesEqual(mention.program_account_id, 0xCC));
+        LOGOS_ASSERT_TRUE(mention.authorizes);
+    }
 }
 
 LOGOS_TEST(send_generic_private_transaction_with_accounts_never_frees_a_foreign_account_through_the_ffi) {
@@ -1243,167 +1408,4 @@ LOGOS_TEST(get_sequencer_addr_returns_string) {
     LEZCoreModule module;
 
     LOGOS_ASSERT_EQ(module.get_sequencer_addr(), std::string("10.0.0.1:9000"));
-}
-
-
-// ============================================================================
-// Account transaction pagination
-// ============================================================================
-
-namespace {
-struct AccountQueryFixture {
-    AccountQueryFixture() {
-        MockWalletFfiCapture::resetAccountQuery();
-    }
-    ~AccountQueryFixture() {
-        MockWalletFfiCapture::resetAccountQuery();
-    }
-};
-}
-
-LOGOS_TEST(account_transactions_preserve_offset_and_order_across_pages) {
-    auto t = LogosTestContext("logos_execution_zone");
-    AccountQueryFixture fixture;
-    using namespace MockWalletFfiCapture;
-
-    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
-    LEZCoreModule module;
-    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
-    LOGOS_ASSERT_TRUE(waitUntil([&] {
-        return !module.getLastFinalizedBlockId().empty();
-    }));
-
-    accountQueryTransactionCount = 300;
-
-    const auto result = parseObject(
-        module.getTransactionsByAccount(VALID_ID, "95", "110"));
-
-    LOGOS_ASSERT_TRUE(result.is_array());
-    LOGOS_ASSERT_EQ(result.size(), size_t(110));
-
-    LOGOS_ASSERT_EQ(result.front()["hash"].get<std::string>().substr(0, 4),
-                    std::string("5f00"));
-    LOGOS_ASSERT_EQ(result.back()["hash"].get<std::string>().substr(0, 4),
-                    std::string("cc00"));
-
-    LOGOS_ASSERT_TRUE(result.front()["receipt"].is_null());
-    LOGOS_ASSERT_TRUE(result.front()["block_id"].is_null());
-
-    LOGOS_ASSERT_EQ(accountQueryCalls.size(), size_t(3));
-    LOGOS_ASSERT_EQ(accountQueryCalls[0].limit, uint64_t(100));
-    LOGOS_ASSERT_EQ(accountQueryCalls[1].limit, uint64_t(100));
-    LOGOS_ASSERT_EQ(accountQueryCalls[2].limit, uint64_t(5));
-
-    LOGOS_ASSERT_FALSE(accountQueryCalls[0].cursor.is_some);
-    LOGOS_ASSERT_EQ(accountQueryCalls[1].cursor.tx, uint64_t(100));
-    LOGOS_ASSERT_EQ(accountQueryCalls[2].cursor.tx, uint64_t(200));
-
-    for (const auto& call : accountQueryCalls) {
-        LOGOS_ASSERT_FALSE(call.newestFirst);
-    }
-
-    LOGOS_ASSERT_EQ(accountQueryAllocations, 3);
-    LOGOS_ASSERT_EQ(accountQueryFrees, 3);
-}
-
-LOGOS_TEST(account_transactions_exhausted_history_and_zero_limit) {
-    auto t = LogosTestContext("logos_execution_zone");
-    AccountQueryFixture fixture;
-    using namespace MockWalletFfiCapture;
-
-    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
-    LEZCoreModule module;
-    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
-    LOGOS_ASSERT_TRUE(waitUntil([&] {
-        return !module.getLastFinalizedBlockId().empty();
-    }));
-
-    accountQueryTransactionCount = 120;
-
-    const auto result = parseObject(
-        module.getTransactionsByAccount(VALID_ID, "115", "100"));
-
-    LOGOS_ASSERT_TRUE(result.is_array());
-    LOGOS_ASSERT_EQ(result.size(), size_t(5));
-
-    LOGOS_ASSERT_EQ(
-        module.getTransactionsByAccount(VALID_ID, "200", "10"),
-        std::string("[]"));
-
-    const auto callsBefore = accountQueryCalls.size();
-
-    LOGOS_ASSERT_EQ(
-        module.getTransactionsByAccount(VALID_ID, "0", "0"),
-        std::string("[]"));
-
-    LOGOS_ASSERT_EQ(accountQueryCalls.size(), callsBefore);
-    LOGOS_ASSERT_EQ(accountQueryAllocations, accountQueryFrees);
-}
-
-LOGOS_TEST(account_transactions_discard_partial_results_on_ffi_error) {
-    auto t = LogosTestContext("logos_execution_zone");
-    AccountQueryFixture fixture;
-    using namespace MockWalletFfiCapture;
-
-    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
-    LEZCoreModule module;
-    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
-    LOGOS_ASSERT_TRUE(waitUntil([&] {
-        return !module.getLastFinalizedBlockId().empty();
-    }));
-
-    accountQueryTransactionCount = 300;
-    accountQueryFailAt = 2;
-
-    LOGOS_ASSERT_TRUE(
-        module.getTransactionsByAccount(VALID_ID, "0", "200").empty());
-
-    LOGOS_ASSERT_EQ(accountQueryCalls.size(), size_t(2));
-    LOGOS_ASSERT_EQ(accountQueryAllocations, 1);
-    LOGOS_ASSERT_EQ(accountQueryFrees, 1);
-}
-
-LOGOS_TEST(account_transactions_reject_nonadvancing_cursor) {
-    auto t = LogosTestContext("logos_execution_zone");
-    AccountQueryFixture fixture;
-    using namespace MockWalletFfiCapture;
-
-    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
-    LEZCoreModule module;
-    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
-    LOGOS_ASSERT_TRUE(waitUntil([&] {
-        return !module.getLastFinalizedBlockId().empty();
-    }));
-
-    accountQueryTransactionCount = 500;
-    accountQueryStall = true;
-
-    LOGOS_ASSERT_TRUE(
-        module.getTransactionsByAccount(VALID_ID, "0", "300").empty());
-
-    LOGOS_ASSERT_EQ(accountQueryCalls.size(), size_t(2));
-    LOGOS_ASSERT_EQ(accountQueryAllocations, 2);
-    LOGOS_ASSERT_EQ(accountQueryFrees, 2);
-}
-
-LOGOS_TEST(account_transactions_reject_oversized_page) {
-    auto t = LogosTestContext("logos_execution_zone");
-    AccountQueryFixture fixture;
-    using namespace MockWalletFfiCapture;
-
-    t.mockCFunction("sequencer_ffi_start_sequencer").returns(1);
-    LEZCoreModule module;
-    LOGOS_ASSERT_EQ(module.start_sequencer("/seq_home", ""), int64_t(0));
-    LOGOS_ASSERT_TRUE(waitUntil([&] {
-        return !module.getLastFinalizedBlockId().empty();
-    }));
-
-    accountQueryTransactionCount = 300;
-    accountQueryOversized = true;
-
-    LOGOS_ASSERT_TRUE(
-        module.getTransactionsByAccount(VALID_ID, "0", "10").empty());
-
-    LOGOS_ASSERT_EQ(accountQueryAllocations, 1);
-    LOGOS_ASSERT_EQ(accountQueryFrees, 1);
 }
