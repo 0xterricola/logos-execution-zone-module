@@ -1,4 +1,3 @@
-#include <utility>
 #include "lez_core_module.h"
 #include "lez_core_ffi_marshalling.h"
 
@@ -38,6 +37,9 @@ namespace {
         for (size_t i = 0; i < identities.size(); ++i) {
             FfiAccountMention mention{};
             mention.identity = identities[i];
+            // Left false, the wallet strips the account's authorization and signature. Authorize, as
+            // `select_program_actor_state` does; the wallet itself demotes a PublicNoSign identity.
+            mention.authorizes = true;
 
             const bool hasOverride =
                 !actor_state_program_account_ids_hex.empty() && !actor_state_program_account_ids_hex[i].empty();
@@ -642,55 +644,135 @@ std::string LEZCoreModule::transfer_public_with_initial_key(
     const std::string& fee_params_json,
     const bool dry_run
 ) {
-    const SendOptions options(walletHandle, fee_params_json, dry_run);
-    if (!options.error().empty()) {
-        return transferResultToJson(nullptr, "transfer_public_with_initial_key: " + options.error());
-    }
-
     FfiBytes32 fromId{};
-    FfiAccountIdentity recipient{};
-    recipient.kind = FfiAccountIdentityKind_PublicForeign;
-    recipient.initial_key.key_type = FfiKeyType_Schnorr;
+    FfiBytes32 expectedToId{};
+    FfiSigningKeyState toInitialKey{};
+    toInitialKey.key_type = FfiKeyType_Schnorr;
 
-    if (!hexToBytes32(expected_to_hex, &recipient.account_id)) {
-        return transferResultToJson(nullptr,
-            "transfer_public_with_initial_key: invalid expected recipient account id");
+    if (!hexToBytes32(expected_to_hex, &expectedToId)) {
+        fprintf(stderr, "transfer_public_with_initial_key: invalid expected recipient account id\n");
+        return transferResultToJson(
+            nullptr, "transfer_public_with_initial_key: invalid expected recipient account id"
+        );
     }
     if (!hexToBytes32(from_hex, &fromId)) {
-        return transferResultToJson(nullptr,
-            "transfer_public_with_initial_key: invalid sender account id");
+        fprintf(stderr, "transfer_public_with_initial_key: invalid sender account id\n");
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: invalid sender account id");
     }
 
     // SigningKeyState's canonical text encoding is its 33-byte
     // Borsh representation: Schnorr discriminant (00) + commitment.
     // Also accept the legacy bare 32-byte commitment.
     const bool canonical =
-        to_initial_key_hex.size() == 66 &&
-        to_initial_key_hex.compare(0, 2, "00") == 0;
+        to_initial_key_hex.size() == 66 && to_initial_key_hex.compare(0, 2, "00") == 0;
 
     if ((!canonical && to_initial_key_hex.size() != 64) ||
         to_initial_key_hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
-        !hexToBytes32(canonical ? to_initial_key_hex.substr(2) : to_initial_key_hex,
-                      &recipient.initial_key.key_commitment)) {
-        return transferResultToJson(nullptr,
+        !hexToBytes32(
+            canonical ? to_initial_key_hex.substr(2) : to_initial_key_hex,
+            &toInitialKey.key_commitment
+        )) {
+        fprintf(
+            stderr,
             "transfer_public_with_initial_key: invalid recipient initial key hex; "
-            "expected 00-prefixed 66-character Schnorr encoding or 64-character commitment");
+            "expected 00-prefixed 66-character Schnorr encoding or 64-character commitment\n"
+        );
+        return transferResultToJson(
+            nullptr,
+            "transfer_public_with_initial_key: invalid recipient initial key hex; "
+            "expected 00-prefixed 66-character Schnorr encoding or 64-character commitment"
+        );
     }
 
     uint8_t amount[16];
     if (!hexToU128(amount_le16_hex, &amount)) {
         fprintf(stderr, "transfer_public_with_initial_key: amount_le16_hex must be 32 hex characters (16 bytes)\n");
-        return transferResultToJson(nullptr, "transfer_public_with_initial_key: amount_le16_hex must be 32 hex characters (16 bytes)");
+        return transferResultToJson(
+            nullptr, "transfer_public_with_initial_key: amount_le16_hex must be 32 hex characters (16 bytes)"
+        );
     }
 
-    FfiTransferResult result{};
-    const FfiOperationError error = wallet_ffi_transfer_public_with_initial_key_checked(walletHandle, &fromId, &recipient, &amount, &result);
+    if (std::memcmp(fromId.data, expectedToId.data, sizeof(fromId.data)) == 0) {
+        fprintf(stderr, "transfer_public_with_initial_key: sender and recipient cannot be the same account\n");
+        return transferResultToJson(
+            nullptr, "transfer_public_with_initial_key: sender and recipient cannot be the same account"
+        );
+    }
+
+    const SendOptions options(walletHandle, fee_params_json, dry_run);
+    if (!options.error().empty()) {
+        return transferResultToJson(nullptr, "transfer_public_with_initial_key: " + options.error());
+    }
+
+    FfiAccountIdentity senderIdentity{};
+    const FfiOperationError resolveError = wallet_ffi_resolve_public_account(fromId, true, &senderIdentity);
+    if (resolveError != FfiOperationError_Success) {
+        fprintf(stderr, "transfer_public_with_initial_key: wallet FFI error %d\n", resolveError);
+        return transferResultToJson(
+            nullptr, "transfer_public_with_initial_key: wallet FFI error " + std::to_string(resolveError)
+        );
+    }
+
+    // Free ONLY the FFI-resolved sender identity on every exit path; the recipient identity
+    // below is built in-module without Rust allocations and must never be passed to the FFI free.
+    struct ResolvedIdentityGuard {
+        FfiAccountIdentity& identity;
+        ~ResolvedIdentityGuard() {
+            wallet_ffi_free_account_identity(&identity);
+        }
+    } senderGuard{senderIdentity};
+
+    FfiAccountIdentity recipientIdentity{};
+    recipientIdentity.kind = FfiAccountIdentityKind_PublicForeign;
+    recipientIdentity.account_id = expectedToId;
+    recipientIdentity.initial_key = toInitialKey;
+
+    // Both mentions target LEZ NATIVE_TOKEN_PROGRAM_ID (32 zero bytes).
+    FfiAccountMention mentions[2]{};
+    mentions[0].identity = senderIdentity;
+    mentions[0].authorizes = true;
+    mentions[1].identity = recipientIdentity;
+    mentions[1].authorizes = false;
+
+    // Borsh encoding of native_token::Message::Transfer { to, amount }:
+    //   0x00 || 32-byte recipient account id || 16-byte little-endian amount
+    uint8_t message[49]{};
+    message[0] = 0x00;
+    std::memcpy(message + 1, expectedToId.data, sizeof(expectedToId.data));
+    std::memcpy(message + 33, amount, sizeof(amount));
+
+    FfiTransactionResult result{};
+    const FfiOperationError error = wallet_ffi_send_generic_public_transaction(
+        walletHandle,
+        mentions,
+        2,
+        0,
+        message,
+        sizeof(message),
+        nullptr,
+        &result
+    );
+    if (error == FfiOperationError_InvalidAccountId) {
+        fprintf(stderr, "transfer_public_with_initial_key: recipient account id does not match its initial key\n");
+        return transferResultToJson(
+            nullptr, "transfer_public_with_initial_key: recipient account id does not match its initial key"
+        );
+    }
     if (error != FfiOperationError_Success) {
         fprintf(stderr, "transfer_public_with_initial_key: wallet FFI error %d\n", error);
-        return transferResultToJson(nullptr, "transfer_public_with_initial_key: wallet FFI error " + std::to_string(error));
+        return transferResultToJson(
+            nullptr, "transfer_public_with_initial_key: wallet FFI error " + std::to_string(error)
+        );
     }
-    std::string resultJson = transferResultToJson(&result, std::string());
-    wallet_ffi_free_transfer_result(&result);
+
+    FfiTransferResult transferResult{};
+    transferResult.tx_hash = result.tx_hash;
+    transferResult.success = result.success;
+    transferResult.is_dry_run = result.is_dry_run;
+    transferResult.dry_run = result.dry_run;
+    transferResult.fee = result.fee;
+    std::string resultJson = transferResultToJson(&transferResult, std::string());
+    wallet_ffi_free_transaction_result(&result);
     return resultJson;
 }
 
@@ -1295,6 +1377,13 @@ int64_t LEZCoreModule::start_sequencer(const std::string& home, const std::strin
         return FfiOperationError_InvalidArgument;
     }
 
+    // So a `bedrock_node_url` of `logos-module://blockchain_module` calls the node as this module.
+    const FfiOperationError originError = sequencer_ffi_set_module_origin("lez_core");
+    if (originError != FfiOperationError_Success) {
+        fprintf(stderr, "start_sequencer: sequencer_ffi_set_module_origin failed: %d\n", originError);
+        return originError;
+    }
+
     lastStartError = 0;
     pendingStart = std::make_shared<SequencerStart>();
     std::thread([start = pendingStart, effective_home, json_args] {
@@ -1884,69 +1973,32 @@ std::string LEZCoreModule::getTransactionsByAccount(
         return {};
     }
 
-    // Preserve the public offset-based API over the FFI's cursor pagination.
-    // Offsets count matching transactions in oldest-first order.
-    if (limitNum == 0) {
-        return "[]";
-    }
-
-    FfiAccountTransactionsCursor cursor{};
-    uint64_t remainingOffset = offsetNum;
-    uint64_t remainingLimit = limitNum;
+    // core_ffi pages by cursor, at most 100 transactions a page, oldest first: skip `offset` of them.
+    constexpr uint64_t kMaxPage = 100;
     nlohmann::json arr = nlohmann::json::array();
-
-    while (remainingLimit > 0) {
-        constexpr uint64_t maxPageSize = 100;
-        const uint64_t skip = std::min(remainingOffset, maxPageSize);
-        const uint64_t pageLimit =
-            skip + std::min(remainingLimit, maxPageSize - skip);
-
+    uint64_t toSkip = offsetNum;
+    FfiAccountTransactionsCursor cursor{};
+    while (arr.size() < limitNum) {
         FfiAccountTransactionsCursor next{};
-        const auto res = sequencer_ffi_query_transactions_by_account(
-            sequencerHandle, id, cursor, pageLimit, false, &next);
-
-        std::unique_ptr<FfiVec_FfiTransaction,
-                        decltype(&primitives_ffi_free_ffi_transaction_vec)>
-            page(res.value, primitives_ffi_free_ffi_transaction_vec);
-
-        if (res.error != FfiOperationError_Success || !page) {
+        PointerResult_FfiVec_FfiTransaction_____FfiOperationError res =
+            sequencer_ffi_query_transactions_by_account(sequencerHandle, id, cursor, kMaxPage, false, &next);
+        if (res.error != FfiOperationError_Success) {
             fprintf(stderr, "getTransactionsByAccount failed : sequencer FFI error %d\n", res.error);
             return {};
         }
-
-        if (page->len > pageLimit ||
-            (page->len != 0 && !page->entries)) {
-            fprintf(stderr, "getTransactionsByAccount failed : invalid transaction page\n");
-            return {};
-        }
-
-        for (uintptr_t i = 0; i < page->len; ++i) {
-            if (remainingOffset > 0) {
-                --remainingOffset;
+        for (uintptr_t i = 0; i < res.value->len && arr.size() < limitNum; ++i) {
+            if (toSkip > 0) {
+                --toSkip;
                 continue;
             }
-            if (remainingLimit == 0) {
-                break;
-            }
-
-            nlohmann::json tx = ffiTransactionToJson(page->entries[i]);
+            nlohmann::json tx = ffiTransactionToJson(res.value->entries[i]);
             attachReceipt(sequencerHandle, tx);
-            arr.push_back(std::move(tx));
-            --remainingLimit;
+            arr.push_back(tx);
         }
-
-        if (remainingLimit == 0 || !next.is_some) {
+        primitives_ffi_free_ffi_transaction_vec(res.value);
+        if (!next.is_some) {
             break;
         }
-
-        if (page->len == 0 ||
-            (cursor.is_some &&
-             (next.entry < cursor.entry ||
-              (next.entry == cursor.entry && next.tx <= cursor.tx)))) {
-            fprintf(stderr, "getTransactionsByAccount failed : pagination cursor did not advance\n");
-            return {};
-        }
-
         cursor = next;
     }
     return jsonToCompactString(arr);

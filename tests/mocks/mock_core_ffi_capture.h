@@ -16,35 +16,24 @@ extern "C" {
 
 namespace MockWalletFfiCapture {
 
-extern FfiSigningKeyState lastRecipientInitialKey;
-extern FfiAccountIdentity lastRecipientIdentity;
-
-struct AccountQueryCall {
-    FfiAccountTransactionsCursor cursor;
-    uint64_t limit;
-    bool newestFirst;
-};
-
-extern std::vector<AccountQueryCall> accountQueryCalls;
-extern uint64_t accountQueryTransactionCount;
-extern int accountQueryFailAt;
-extern bool accountQueryStall;
-extern bool accountQueryOversized;
-extern int accountQueryAllocations;
-extern int accountQueryFrees;
-
-void resetAccountQuery();
-
-
 extern uint8_t lastTransferShieldedIdentifier[32];
 extern uint8_t lastTransferPrivateIdentifier[32];
 
 // Last generic transaction's arguments. Pointers inside are only valid during the call.
 extern std::vector<FfiAccountMention> lastMentions;
+extern uintptr_t lastRootMention;
+extern std::vector<uint8_t> lastMessage;
+extern bool lastPayerWasNull;
+extern FfiBytes32 lastPayer;
 // Each last mention's viewing public key bytes, copied while the call's pointers were valid.
 extern std::vector<std::vector<uint8_t>> lastViewingPublicKeys;
 extern FfiBytes32 lastSelfAccountId;
 extern std::vector<FfiDependency> lastPrograms;
+
+// Public account resolution and identity frees observed by the mock.
+extern FfiBytes32 lastResolvedPublicAccountId;
+extern bool lastResolvedPublicNeedsSign;
+extern std::vector<FfiAccountIdentity> freedAccountIdentities;
 
 // Last sequencer setup/start's home and JSON args, copied while the call's pointers were valid;
 // empty for a null one.

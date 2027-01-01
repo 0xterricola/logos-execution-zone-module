@@ -22,31 +22,16 @@ extern "C" {
 #include <cstring>
 
 namespace MockWalletFfiCapture {
-
-FfiSigningKeyState lastRecipientInitialKey{};
-FfiAccountIdentity lastRecipientIdentity{};
-
-std::vector<AccountQueryCall> accountQueryCalls;
-uint64_t accountQueryTransactionCount = 0;
-int accountQueryFailAt = 0;
-bool accountQueryStall = false;
-bool accountQueryOversized = false;
-int accountQueryAllocations = 0;
-int accountQueryFrees = 0;
-
-void resetAccountQuery() {
-    accountQueryCalls.clear();
-    accountQueryTransactionCount = 0;
-    accountQueryFailAt = 0;
-    accountQueryStall = false;
-    accountQueryOversized = false;
-    accountQueryAllocations = 0;
-    accountQueryFrees = 0;
-}
-
 std::vector<FfiAccountMention> lastMentions;
+uintptr_t lastRootMention = 0;
+std::vector<uint8_t> lastMessage;
+bool lastPayerWasNull = false;
+FfiBytes32 lastPayer{};
 std::vector<std::vector<uint8_t>> lastViewingPublicKeys;
 std::vector<FfiDependency> lastPrograms;
+FfiBytes32 lastResolvedPublicAccountId{};
+bool lastResolvedPublicNeedsSign = false;
+std::vector<FfiAccountIdentity> freedAccountIdentities;
 std::string lastSequencerHome;
 std::string lastSequencerJson;
 FeeSettings feeSettings;
@@ -151,6 +136,11 @@ FfiOperationError sequencer_ffi_setup(const char *home,
 bool sequencer_ffi_is_healthy(const SequencerServiceFFI *sequencer) {
     LOGOS_CMOCK_RECORD("sequencer_ffi_is_healthy");
     return LOGOS_CMOCK_RETURN(int, "sequencer_ffi_is_healthy") != 0;
+}
+
+FfiOperationError sequencer_ffi_set_module_origin(const char *module_name) {
+    LOGOS_CMOCK_RECORD("sequencer_ffi_set_module_origin");
+    return static_cast<FfiOperationError>(LOGOS_CMOCK_RETURN(int, "sequencer_ffi_set_module_origin"));
 }
 
 InitializedSequencerServiceFFIResult sequencer_ffi_start_sequencer(const Runtime *runtime,
@@ -319,13 +309,9 @@ static FfiOperationError fillAccount(const char* key, FfiAccount* out_account) {
 static FfiOperationError fillPublicAccountIdentity(const char* key, FfiAccountIdentity *out_account_identity) {
     const int err = LogosCMockStore::instance().getReturn<int>(key);
     if (err == 0 && out_account_identity) {
+        *out_account_identity = FfiAccountIdentity{};
         out_account_identity->kind = FfiAccountIdentityKind::FfiAccountIdentityKind_Public;
         memset(out_account_identity->account_id.data, 0xAA, sizeof(out_account_identity->account_id));
-        out_account_identity->key_path = nullptr;
-        memset(out_account_identity->nullifier_secret_key.data, 0x00, sizeof(out_account_identity->nullifier_secret_key));
-        memset(out_account_identity->nullifier_public_key.data, 0x00, sizeof(out_account_identity->nullifier_public_key));
-        out_account_identity->viewing_public_key = nullptr;
-        out_account_identity->viewing_public_key_len = 0;
     }
     return static_cast<FfiOperationError>(err);
 }
@@ -346,9 +332,17 @@ static FfiOperationError fillPrivateAccountIdentity(const char* key, FfiAccountI
 
 static FfiOperationError fillTransactionResult(const char* key, FfiTransactionResult *out_result) {
     const int err = LogosCMockStore::instance().getReturn<int>(key);
+    const MockWalletFfiCapture::FeeSettings& settings = MockWalletFfiCapture::feeSettings;
+    MockWalletFfiCapture::feeSettingsAtLastSend = settings;
     if (out_result) {
         out_result->success = (err == 0);
-        if (err == 0) {
+        if (err == 0 && settings.dry_run) {
+            out_result->tx_hash = nullptr;
+            out_result->is_dry_run = true;
+            out_result->dry_run.fee_at_head.data[0] = 42;
+            out_result->fee.kind = FfiFeeKind_Public;
+            out_result->fee.public_fee.gas_limit = settings.fee_params.gas_limit;
+        } else if (err == 0) {
             const char* tx = LogosCMockStore::instance().getReturnString("transaction_tx_hash");
             // getReturnString yields "" (non-null) when unset; fall back to a default.
             out_result->tx_hash = strdup((tx && *tx) ? tx : "0xmocktxhash2");
@@ -356,7 +350,7 @@ static FfiOperationError fillTransactionResult(const char* key, FfiTransactionRe
             out_result->tx_hash = nullptr;
         }
         out_result->secrets_data = nullptr;
-        out_result->secrets_size = 0; 
+        out_result->secrets_size = 0;
     }
     return static_cast<FfiOperationError>(err);
 }
@@ -508,25 +502,6 @@ FfiOperationError wallet_ffi_transfer_public(
     return fillTransferResult("wallet_ffi_transfer_public", out_result);
 }
 
-FfiOperationError wallet_ffi_transfer_public_with_initial_key(
-    WalletHandle*, const FfiBytes32*, const FfiSigningKeyState* initial_key,
-    const uint8_t (*)[16], FfiTransferResult* out_result) {
-    LOGOS_CMOCK_RECORD("wallet_ffi_transfer_public_with_initial_key");
-    MockWalletFfiCapture::lastRecipientInitialKey = *initial_key;
-    return fillTransferResult("wallet_ffi_transfer_public_with_initial_key", out_result);
-}
-
-
-FfiOperationError wallet_ffi_transfer_public_with_initial_key_checked(
-    WalletHandle*, const FfiBytes32*, const FfiAccountIdentity* recipient,
-    const uint8_t (*)[16], FfiTransferResult* out_result) {
-    LOGOS_CMOCK_RECORD("wallet_ffi_transfer_public_with_initial_key_checked");
-    MockWalletFfiCapture::lastRecipientIdentity = *recipient;
-    MockWalletFfiCapture::lastRecipientInitialKey = recipient->initial_key;
-    return fillTransferResult(
-        "wallet_ffi_transfer_public_with_initial_key_checked", out_result);
-}
-
 FfiOperationError wallet_ffi_transfer_shielded(
     WalletHandle*, const FfiBytes32*, const FfiPrivateAccountKeys*,
     const uint8_t (*)[16],
@@ -573,10 +548,15 @@ void wallet_ffi_free_transfer_result(FfiTransferResult* result) {
 
 FfiOperationError wallet_ffi_resolve_public_account(FfiBytes32 account_id, bool needs_sign, FfiAccountIdentity *out_account_identity) {
     LOGOS_CMOCK_RECORD("wallet_ffi_resolve_public_account");
+    MockWalletFfiCapture::lastResolvedPublicAccountId = account_id;
+    MockWalletFfiCapture::lastResolvedPublicNeedsSign = needs_sign;
     const FfiOperationError err = fillPublicAccountIdentity("wallet_ffi_resolve_public_account", out_account_identity);
-    // As the real resolver does: an account that need not sign is mentioned as PublicNoSign.
-    if (err == FfiOperationError_Success && out_account_identity && !needs_sign)
-        out_account_identity->kind = FfiAccountIdentityKind::FfiAccountIdentityKind_PublicNoSign;
+    if (err == FfiOperationError_Success && out_account_identity) {
+        out_account_identity->account_id = account_id;
+        // As the real resolver does: an account that need not sign is mentioned as PublicNoSign.
+        if (!needs_sign)
+            out_account_identity->kind = FfiAccountIdentityKind::FfiAccountIdentityKind_PublicNoSign;
+    }
     return err;
 }
 
@@ -587,6 +567,9 @@ FfiOperationError wallet_ffi_resolve_private_account(WalletHandle *handle, FfiBy
 
 void wallet_ffi_free_account_identity(FfiAccountIdentity *account_identity){
     LOGOS_CMOCK_RECORD("wallet_ffi_free_account_identity");
+    if (account_identity) {
+        MockWalletFfiCapture::freedAccountIdentities.push_back(*account_identity);
+    }
     if (account_identity && account_identity->viewing_public_key) {
         free(const_cast<uint8_t*>(account_identity->viewing_public_key));
         account_identity->viewing_public_key = nullptr;
@@ -615,7 +598,19 @@ FfiOperationError wallet_ffi_send_generic_public_transaction(WalletHandle *handl
 uintptr_t account_mentions_size, uintptr_t root_mention, const uint8_t *message, uintptr_t message_size,
 const FfiBytes32 *payer, FfiTransactionResult *out_result) {
     LOGOS_CMOCK_RECORD("wallet_ffi_send_generic_public_transaction");
-    MockWalletFfiCapture::lastMentions.assign(account_mentions, account_mentions + account_mentions_size);
+    if (account_mentions && account_mentions_size > 0) {
+        MockWalletFfiCapture::lastMentions.assign(account_mentions, account_mentions + account_mentions_size);
+    } else {
+        MockWalletFfiCapture::lastMentions.clear();
+    }
+    MockWalletFfiCapture::lastRootMention = root_mention;
+    if (message && message_size > 0) {
+        MockWalletFfiCapture::lastMessage.assign(message, message + message_size);
+    } else {
+        MockWalletFfiCapture::lastMessage.clear();
+    }
+    MockWalletFfiCapture::lastPayerWasNull = (payer == nullptr);
+    MockWalletFfiCapture::lastPayer = payer ? *payer : FfiBytes32{};
     return fillTransactionResult("wallet_ffi_send_generic_public_transaction", out_result);
 }
 
@@ -866,81 +861,20 @@ PointerResult_FfiVec_FfiTransaction_____FfiOperationError sequencer_ffi_query_tr
                                                                                                              uint64_t limit,
                                                                                                              bool newest_first,
                                                                                                              FfiAccountTransactionsCursor *next_cursor) {
-    if (next_cursor) {
-        *next_cursor = {};
-    }
     LOGOS_CMOCK_RECORD("sequencer_ffi_query_transactions_by_account");
-    using namespace MockWalletFfiCapture;
-
-    accountQueryCalls.push_back({cursor, limit, newest_first});
-
-    PointerResult_FfiVec_FfiTransaction_____FfiOperationError res{};
+    if (next_cursor) {
+        next_cursor->is_some = false;
+    }
+    // It is pointless to create an instance of mocked FFI type in this exact case.
+    // All what is done with it is marshalling.
+    PointerResult_FfiVec_FfiTransaction_____FfiOperationError res;
+    res.value = nullptr;
     res.error = FfiOperationError_InternalError;
-
-    if (accountQueryFailAt > 0 &&
-        accountQueryCalls.size() == static_cast<size_t>(accountQueryFailAt)) {
-        return res;
-    }
-
-    if (limit > 100 || newest_first) {
-        res.error = FfiOperationError_InvalidArgument;
-        return res;
-    }
-
-    const uint64_t start = cursor.is_some ? cursor.tx : 0;
-    const uint64_t available =
-        start < accountQueryTransactionCount
-            ? accountQueryTransactionCount - start : 0;
-
-    uint64_t count = available < limit ? available : limit;
-    if (accountQueryOversized) {
-        count = limit + 1;
-    }
-
-    auto* page = new FfiVec_FfiTransaction{};
-    page->len = count;
-    page->capacity = count;
-    page->entries = new FfiTransaction[count]{};
-
-    for (uint64_t i = 0; i < count; ++i) {
-        auto* body = new FfiPublicTransactionBody{};
-        const uint64_t sequence = start + i;
-        body->hash.data[0] = static_cast<uint8_t>(sequence);
-        body->hash.data[1] = static_cast<uint8_t>(sequence >> 8);
-        page->entries[i].kind = FfiTransactionKind_Public;
-        page->entries[i].body.public_body = body;
-    }
-
-    if (next_cursor && start + count < accountQueryTransactionCount) {
-        next_cursor->is_some = true;
-        next_cursor->entry = 1;
-        next_cursor->tx = start + count;
-
-        if (accountQueryStall && cursor.is_some) {
-            *next_cursor = cursor;
-        }
-    }
-
-    ++accountQueryAllocations;
-    res.value = page;
-    res.error = FfiOperationError_Success;
     return res;
 }
 
 void primitives_ffi_free_ffi_transaction_vec(FfiVec_FfiTransaction *val) {
     LOGOS_CMOCK_RECORD("primitives_ffi_free_ffi_transaction_vec");
-
-    if (!val) {
-        return;
-    }
-
-    for (uintptr_t i = 0; i < val->len; ++i) {
-        delete val->entries[i].body.public_body;
-    }
-
-    delete[] val->entries;
-    delete val;
-    ++MockWalletFfiCapture::accountQueryFrees;
 }
 
 } // extern "C"

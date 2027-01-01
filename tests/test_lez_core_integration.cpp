@@ -31,3 +31,16 @@ LOGOS_TEST(integration_account_id_from_base58_rejects_garbage) {
     // Clearly invalid base58 input should not decode to a valid id.
     LOGOS_ASSERT_TRUE(module.account_id_from_base58("!!!not-base58!!!").empty());
 }
+
+LOGOS_TEST(integration_initial_key_vector_base58) {
+    LEZCoreModule module;
+
+    // LEZ AccountId::for_initial_key vector (commitment = 32 bytes of 0x07).
+    const std::string idHex =
+        "05632aee65b44d0049d2bdef740a5528d4174a379147586752b5a3943a7bf809";
+    const std::string expectedBase58 =
+        "N2k68narJVM21VGmt8V6nM5o9E38ASXxAwvLZzt7XjE";
+
+    LOGOS_ASSERT_EQ(module.account_id_to_base58(idHex), expectedBase58);
+    LOGOS_ASSERT_EQ(module.account_id_from_base58(expectedBase58), idHex);
+}
